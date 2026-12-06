@@ -1,7 +1,6 @@
 use crate::{
     change_detection::{CheckChangeTicks, Tick},
     error::{BevyError, Result},
-    never::Never,
     prelude::FromWorld,
     schedule::{InternedSystemSet, SystemSet},
     system::{
@@ -13,7 +12,7 @@ use crate::{
 
 use alloc::{borrow::Cow, format, string::String, vec, vec::Vec};
 use bevy_utils::prelude::DebugName;
-use core::marker::PhantomData;
+use core::{marker::PhantomData, mem::DropGuard};
 use variadics_please::all_tuples;
 
 #[cfg(feature = "trace")]
@@ -542,6 +541,20 @@ where
     /// Return this system with a new name.
     ///
     /// Useful to give closure systems more readable and unique names for debugging and tracing.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use bevy_utils::DebugName;
+    /// # use bevy_ecs::prelude::*;
+    /// # use bevy_ecs::system::{RunSystemOnce, SystemName};
+    /// # let mut world = World::new();
+    /// let function = |name: SystemName| {
+    ///     assert_eq!(name.name(), DebugName::borrowed("system name"));
+    /// };
+    /// let system = IntoSystem::into_system(function).with_name("system name");
+    /// let name = world.run_system_once(system).unwrap();
+    /// ```
     pub fn with_name(mut self, new_name: impl Into<Cow<'static, str>>) -> Self {
         self.system_meta.set_name(new_name.into());
         self
@@ -584,12 +597,11 @@ fn init_param_or_panic<P: SystemParam>(
             let mut access = err2.access.clone();
             let err1 = P::init_access(state, system_meta, &mut access).err();
             panic_for_param_conflict(system_meta.name(), world, err1, err2);
-        } else {
-            // The ordinary panic message includes multiple `DebugName`s,
-            // each of which would be replaced with an "Enable the debug feature" message.
-            // Don't even bother calling `init_access` again if we can't use the parameter name.
-            panic_for_param_conflict_no_debug(err2);
         }
+        // The ordinary panic message includes multiple `DebugName`s,
+        // each of which would be replaced with an "Enable the debug feature" message.
+        // Don't even bother calling `init_access` again if we can't use the parameter name.
+        panic_for_param_conflict_no_debug(err2);
     });
     access
 }
@@ -727,13 +739,13 @@ impl<T> IntoResult<T> for Result<T, BevyError> {
 // `impl<T> IntoResult<T> for T` when `T` = `!`.
 // Use explicit impls for `()` and `bool` so diverging functions
 // can be used for systems and conditions.
-impl IntoResult<()> for Never {
+impl IntoResult<()> for ! {
     fn into_result(self) -> Result<(), RunSystemError> {
         self
     }
 }
 
-impl IntoResult<bool> for Never {
+impl IntoResult<bool> for ! {
     fn into_result(self) -> Result<bool, RunSystemError> {
         self
     }
@@ -776,26 +788,6 @@ where
         input: SystemIn<'_, Self>,
         world: UnsafeWorldCell,
     ) -> Result<Self::Out, RunSystemError> {
-        // This guard is used by exclusive systems to temporarily set the world's
-        // last change tick to the system's last run tick, and then restore it
-        // when the system finishes running, regardless of whether the system
-        // completes successfully or panics.
-        struct LastTickGuard<'a> {
-            world: UnsafeWorldCell<'a>,
-            last_tick: Tick,
-        }
-        // By setting the change tick in the drop impl, we ensure that
-        // the change tick gets reset even if a panic occurs during the scope.
-        impl Drop for LastTickGuard<'_> {
-            fn drop(&mut self) {
-                // SAFETY: The guard was only created under exclusive access to
-                // the world, and nothing else is accessing the world mutably
-                // when this drop occurs.
-                let world = unsafe { self.world.world_mut() };
-                world.last_change_tick = self.last_tick;
-            }
-        }
-
         #[cfg(feature = "trace")]
         let _span_guard = self.system_meta.system_span.enter();
 
@@ -813,10 +805,19 @@ where
 
             (
                 change_tick,
-                Some(LastTickGuard {
-                    world,
-                    last_tick: previous_tick,
-                }),
+                // This guard is used by exclusive systems to temporarily set the world's
+                // last change tick to the system's last run tick, and then restore it
+                // when the system finishes running, regardless of whether the system
+                // completes successfully or panics.
+                // By setting the change tick in the drop impl, we ensure that
+                // the change tick gets reset even if a panic occurs during the scope.
+                Some(DropGuard::new((), move |()| {
+                    // SAFETY: The guard was only created under exclusive access to
+                    // the world, and nothing else is accessing the world mutably
+                    // when this drop occurs.
+                    let world = unsafe { world.world_mut() };
+                    world.last_change_tick = previous_tick;
+                })),
             )
         } else {
             (world.increment_change_tick(), None)
@@ -855,14 +856,16 @@ where
         IntoResult::into_result(out)
     }
 
-    #[cfg(feature = "hotpatching")]
     #[inline]
     fn refresh_hotpatch(&mut self) {
-        let new = subsecond::HotFn::current(<F as SystemParamFunction<Marker>>::run).ptr_address();
-        if new != self.current_ptr {
-            log::debug!("system {} hotpatched", self.name());
+        #[cfg(feature = "hotpatching")]
+        {
+            let new = subsecond::HotFn::current(F::run).ptr_address();
+            if new != self.current_ptr {
+                log::debug!("system {} hotpatched", self.name());
+            }
+            self.current_ptr = new;
         }
-        self.current_ptr = new;
     }
 
     #[inline]
@@ -890,6 +893,15 @@ where
             param: F::Param::init_state(world),
             world_id: world.id(),
         });
+        #[cfg(feature = "trace")]
+        {
+            // Only a schedule's own span becomes the parent, never e.g. the "plugin build" span.
+            let parent = Span::current();
+            if parent.metadata().is_some_and(|m| m.name() == "schedule") {
+                let name = self.system_meta.name.clone().to_string();
+                self.system_meta.system_span = info_span!(parent: &parent, "system", name = name);
+            }
+        }
         self.system_meta.last_run = world.change_tick().relative_to(Tick::MAX);
         let access =
             init_param_or_panic::<F::Param>(&state.param, &mut self.system_meta, world.into());
